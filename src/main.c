@@ -145,46 +145,78 @@ static int handle_local_or_blocked(socket_t sock, const uint8_t *packet, size_t 
     return send_packet(sock, response, response_len, client, client_len);
 }
 
+/**
+ * @brief 处理客户端DNS查询请求
+ * 
+ * 该函数是DNS中继服务器的核心处理函数，负责处理从客户端收到的DNS查询请求。
+ * 处理流程：
+ * 1. 解析DNS消息头部和问题部分
+ * 2. 检查操作码，仅支持标准查询(OPCODE=0)
+ * 3. 对于A记录查询，依次尝试：本地域名表 → 缓存 → 上游转发
+ * 4. 转发时分配唯一中继ID，将原始ID替换为中继ID后发送给上游
+ * 
+ * @param sock 服务器socket
+ * @param packet DNS请求数据包
+ * @param packet_len 数据包长度
+ * @param client 客户端地址
+ * @param client_len 客户端地址长度
+ * @param upstream 上游DNS服务器地址
+ * @param name_table 本地域名映射表
+ * @param cache DNS响应缓存
+ * @param relay_table 中继请求跟踪表
+ * @param debug_level 调试级别
+ * @param seq 请求序列号（用于日志）
+ */
 static void handle_client_query(socket_t sock, uint8_t *packet, size_t packet_len,
                                 const struct sockaddr_storage *client, int client_len,
                                 const struct sockaddr_in *upstream, const NameTable *name_table,
                                 DnsCache *cache, RelayTable *relay_table, int debug_level,
                                 unsigned long *seq)
 {
-    DnsHeader header;
-    DnsQuestion question;
-    const NameTableEntry *entry;
-    uint8_t response[DNS_MAX_PACKET_SIZE];
-    size_t response_len = 0;
-    uint64_t now = platform_now_ms();
+    DnsHeader header;           /* DNS消息头部 */
+    DnsQuestion question;       /* DNS查询问题 */
+    const NameTableEntry *entry; /* 域名表匹配结果 */
+    uint8_t response[DNS_MAX_PACKET_SIZE]; /* 响应缓冲区 */
+    size_t response_len = 0;    /* 响应数据长度 */
+    uint64_t now = platform_now_ms(); /* 当前时间戳（毫秒） */
 
+    /* 步骤1：解析DNS头部 */
     if (dns_parse_header(packet, packet_len, &header) != 0) {
-        return;
+        return;  /* 头部解析失败，直接丢弃 */
     }
+
+    /* 步骤2：解析DNS问题部分 */
     if (dns_parse_question(packet, packet_len, &question) != 0) {
+        /* 问题解析失败，返回格式错误(FormErr) */
         if (dns_build_error_response(packet, packet_len, NULL, 1, response, sizeof(response), &response_len) == 0) {
             send_packet(sock, response, response_len, client, client_len);
         }
         return;
     }
 
+    /* 步骤3：记录查询日志 */
     (*seq)++;
     log_query(debug_level, *seq, client, &question);
 
+    /* 步骤4：检查操作码，仅支持标准查询(OPCODE=0) */
     if (dns_opcode(header.flags) != 0) {
+        /* 不支持的操作码，返回拒绝(Refused) */
         if (dns_build_error_response(packet, packet_len, &question, 4, response, sizeof(response), &response_len) == 0) {
             send_packet(sock, response, response_len, client, client_len);
         }
         return;
     }
 
+    /* 步骤5：仅处理A记录查询 */
     if (question.qtype == DNS_TYPE_A && question.qclass == DNS_CLASS_IN) {
+        /* 5.1 尝试本地域名表匹配 */
         entry = name_table_find(name_table, question.qname);
         if (entry != NULL) {
             handle_local_or_blocked(sock, packet, packet_len, &question, entry, client, client_len, debug_level);
             return;
         }
 
+        /* 5.2 尝试缓存查询 */
         if (dns_cache_get(cache, question.qname, question.qtype, question.qclass, now, header.id,
                           response, sizeof(response), &response_len) == 0) {
             if (debug_level >= 2) {
@@ -195,22 +227,29 @@ static void handle_client_query(socket_t sock, uint8_t *packet, size_t packet_le
         }
     }
 
+    /* 步骤6：转发到上游DNS服务器 */
     {
+        /* 6.1 分配中继ID，建立客户端请求与上游响应的映射 */
         RelayEntry *relay = relay_alloc_id(relay_table, header.id, client, client_len,
                                            question.qname, question.qtype, question.qclass, now);
         if (relay == NULL) {
+            /* 中继表已满，返回服务器失败(ServFail) */
             if (dns_build_error_response(packet, packet_len, &question, 2, response, sizeof(response), &response_len) == 0) {
                 send_packet(sock, response, response_len, client, client_len);
             }
             return;
         }
 
+        /* 6.2 将DNS包ID替换为中继ID */
         dns_set_id(packet, relay->relay_id);
+
+        /* 6.3 发送到上游服务器 */
         if (send_packet4(sock, packet, packet_len, upstream) != 0) {
             if (debug_level >= 1) {
                 printf("  upstream send failed: %s\n", platform_socket_error());
             }
-            relay_remove(relay);
+            relay_remove(relay);  /* 发送失败，清理中继条目 */
+            /* 返回服务器失败(ServFail) */
             if (dns_build_error_response(packet, packet_len, &question, 2, response, sizeof(response), &response_len) == 0) {
                 dns_set_id(response, header.id);
                 send_packet(sock, response, response_len, client, client_len);
@@ -218,6 +257,7 @@ static void handle_client_query(socket_t sock, uint8_t *packet, size_t packet_le
             return;
         }
 
+        /* 6.4 调试日志 */
         if (debug_level >= 2) {
             printf("  relay: original_id=%u relay_id=%u upstream=%s\n",
                    (unsigned)header.id, (unsigned)relay->relay_id, inet_ntoa(upstream->sin_addr));
